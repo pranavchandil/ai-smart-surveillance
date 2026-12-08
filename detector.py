@@ -50,6 +50,14 @@ torch.set_num_threads(4)
 USE_VIDEO = False
 VIDEO_PATH = "demo_surveillance.mp4"
 
+# Model paths & inference config
+FIRE_MODEL_PATH = "fire.pt"
+OBJECT_MODEL_PATH = "yolov8s.pt"
+OBJECT_IMGSZ = 480
+WEAPON_MODEL_PATH = "best_weapon.pt"
+WEAPON_CONF = 0.5
+WEAPON_EVERY_N_FRAMES = 2
+
 # Cooldown for alerts
 last_alert = {"fire": 0, "abandoned": 0, "weapon": 0, "crowd": 0}
 COOLDOWN = 10
@@ -58,20 +66,20 @@ COOLDOWN = 10
 ABANDONED_SECONDS = 7
 ABANDONED_PERSON_DISTANCE = 150
 STATIONARY_PIXELS = 35
-TRACK_GRACE_SECONDS = 2.0
-TRACK_INHERIT_DISTANCE = 40
+TRACK_GRACE_SECONDS = 5
+TRACK_INHERIT_DISTANCE = 60
 ALERT_BANNER_SECONDS = 5.0
 
 # Detection confidence thresholds
-GLOBAL_CONF = 0.25
+GLOBAL_CONF = 0.20
 CLASS_THRESHOLDS = {
     "fire": 0.4,
     "person": 0.4,
-    "backpack": 0.4,
-    "handbag": 0.4,
-    "suitcase": 0.4,
+    "backpack": 0.20,
+    "handbag": 0.20,
+    "suitcase": 0.20,
     "knife": 0.30,
-    "scissors": 0.30,
+    "scissors": 0.50,
 }
 
 capture_lock = threading.Lock()
@@ -110,6 +118,7 @@ def set_mode(use_video=None):
     """Switch between Live Camera and Video Demo mode safely."""
     global USE_VIDEO, cap, crowd_start_time
     global abandoned_banner_until, weapon_alert_until, last_weapon_box
+    global weapon_frame_counter, last_custom_weapon_detections
     with capture_lock:
         target = (not USE_VIDEO) if use_video is None else bool(use_video)
         if target and not os.path.exists(VIDEO_PATH):
@@ -128,6 +137,8 @@ def set_mode(use_video=None):
         abandoned_banner_until = 0.0
         weapon_alert_until = 0.0
         last_weapon_box = None
+        weapon_frame_counter = 0
+        last_custom_weapon_detections = []
         crowd_start_time = None
         return {
             "use_video": USE_VIDEO,
@@ -137,8 +148,9 @@ def set_mode(use_video=None):
 
 
 # ============================= MODELS =============================
-fire_model = YOLO("fire.pt").to(device)
-object_model = YOLO("yolov8n.pt").to(device)
+fire_model = YOLO(FIRE_MODEL_PATH).to(device)
+object_model = YOLO(OBJECT_MODEL_PATH).to(device)
+weapon_model = YOLO(WEAPON_MODEL_PATH).to(device)
 
 log_file = "surveillance_log.csv"
 object_trackers = {}
@@ -146,6 +158,8 @@ abandoned_alerted = set()
 abandoned_banner_until = 0.0
 weapon_alert_until = 0.0
 last_weapon_box = None
+weapon_frame_counter = 0
+last_custom_weapon_detections = []
 crowd_start_time = None
 
 last_beep = 0
@@ -236,10 +250,26 @@ def _build_offline_dashboard(message):
     return np.vstack((header, dashboard))
 
 
+def _find_matching_track(cx, cy, now, exclude_ids):
+    """Find the closest recent track within TRACK_GRACE_SECONDS and TRACK_INHERIT_DISTANCE."""
+    best_id = None
+    best_dist = TRACK_INHERIT_DISTANCE
+    for tid, t in object_trackers.items():
+        if tid in exclude_ids:
+            continue
+        if now - t["last_seen"] <= TRACK_GRACE_SECONDS:
+            d = calculate_distance(t["last_pos"], (cx, cy))
+            if d <= best_dist:
+                best_dist = d
+                best_id = tid
+    return best_id
+
+
 def generate_frames():
     """Yield multipart/x-mixed-replace JPEG frames of the 4-zone dashboard."""
     global cap, crowd_start_time, fps_start_time, frame_count, fps
     global abandoned_banner_until, weapon_alert_until, last_weapon_box
+    global weapon_frame_counter, last_custom_weapon_detections
 
     while True:
         with capture_lock:
@@ -320,7 +350,7 @@ def generate_frames():
             original,
             persist=True,
             tracker="bytetrack.yaml",
-            imgsz=480,
+            imgsz=OBJECT_IMGSZ,
             verbose=False,
             conf=GLOBAL_CONF,
             device=device,
@@ -329,7 +359,7 @@ def generate_frames():
         current_persons = []
         person_count = 0
         bag_detections = []
-        weapon_detections = []
+        coco_weapon_detections = []
 
         # Pass 1: collect all persons and filter detections by per-class thresholds
         for r in results:
@@ -353,7 +383,7 @@ def generate_frames():
                 elif label in ["backpack", "handbag", "suitcase"]:
                     bag_detections.append((track_id, label, conf, x1, y1, x2, y2, cx, cy))
                 elif label in ["knife", "scissors"]:
-                    weapon_detections.append((label, conf, x1, y1, x2, y2))
+                    coco_weapon_detections.append((label, conf, x1, y1, x2, y2))
 
         # Pass 2: evaluate bags with complete current_persons list
         seen_bag_ids = set()
@@ -362,26 +392,17 @@ def generate_frames():
             box_thickness = 2
             box_label = label.upper()
 
-            if track_id is not None:
-                seen_bag_ids.add(track_id)
-                if track_id not in object_trackers:
-                    # Inherit timer if a recently lost stationary bag appears within 40px
-                    inherited = None
-                    best_dist = TRACK_INHERIT_DISTANCE
-                    best_old_id = None
-                    for old_id, old_t in list(object_trackers.items()):
-                        if old_id in seen_bag_ids:
-                            continue
-                        if now - old_t["last_seen"] <= TRACK_GRACE_SECONDS:
-                            d_lost = calculate_distance(old_t["last_pos"], (cx, cy))
-                            if d_lost <= best_dist:
-                                best_dist = d_lost
-                                best_old_id = old_id
-                                inherited = old_t
+            effective_id = track_id
+            if effective_id is None:
+                effective_id = _find_matching_track(cx, cy, now, seen_bag_ids)
 
-                    if inherited is not None:
-                        del object_trackers[best_old_id]
-                        object_trackers[track_id] = {
+            if effective_id is not None:
+                seen_bag_ids.add(effective_id)
+                if effective_id not in object_trackers:
+                    old_id = _find_matching_track(cx, cy, now, seen_bag_ids)
+                    if old_id is not None:
+                        inherited = object_trackers.pop(old_id)
+                        object_trackers[effective_id] = {
                             "start_time": inherited["start_time"],
                             "last_pos": (cx, cy),
                             "stationary_time": now - inherited["start_time"],
@@ -391,10 +412,10 @@ def generate_frames():
                             "last_box": (x1, y1, x2, y2),
                             "label": label,
                         }
-                        if best_old_id in abandoned_alerted:
-                            abandoned_alerted.add(track_id)
+                        if old_id in abandoned_alerted:
+                            abandoned_alerted.add(effective_id)
                     else:
-                        object_trackers[track_id] = {
+                        object_trackers[effective_id] = {
                             "start_time": now,
                             "last_pos": (cx, cy),
                             "stationary_time": 0.0,
@@ -405,7 +426,7 @@ def generate_frames():
                             "label": label,
                         }
 
-                t = object_trackers[track_id]
+                t = object_trackers[effective_id]
                 dist = calculate_distance(t["last_pos"], (cx, cy))
 
                 if dist < STATIONARY_PIXELS:
@@ -425,14 +446,14 @@ def generate_frames():
                         if calculate_distance((cx, cy), (px, py)) < ABANDONED_PERSON_DISTANCE:
                             is_abandoned = False
                             break
-                    if is_abandoned and not t["alerted"] and track_id not in abandoned_alerted:
+                    if is_abandoned and not t["alerted"] and effective_id not in abandoned_alerted:
                         t["alerted"] = True
-                        abandoned_alerted.add(track_id)
+                        abandoned_alerted.add(effective_id)
                         t["alert_until"] = now + ALERT_BANNER_SECONDS
                         abandoned_banner_until = max(abandoned_banner_until, t["alert_until"])
                         beep()
                         log_event(
-                            "Zone 2", f"Abandoned {label} (ID:{track_id})", conf
+                            "Zone 2", f"Abandoned {label} (ID:{effective_id})", conf
                         )
 
                 if now < t["alert_until"]:
@@ -484,10 +505,30 @@ def generate_frames():
             )
 
         # ==================== ZONE 4: WEAPON ====================
+        weapon_frame_counter += 1
+        weapon_ran_now = (weapon_frame_counter - 1) % WEAPON_EVERY_N_FRAMES == 0
+        if weapon_ran_now:
+            weapon_results = weapon_model(
+                original,
+                imgsz=OBJECT_IMGSZ,
+                verbose=False,
+                conf=WEAPON_CONF,
+                device=device,
+            )
+            fresh_weapons = []
+            for wr in weapon_results:
+                for wbox in wr.boxes:
+                    wcls = int(wbox.cls[0])
+                    wlabel = weapon_model.names[wcls]
+                    wconf = float(wbox.conf[0])
+                    wx1, wy1, wx2, wy2 = map(int, wbox.xyxy[0])
+                    fresh_weapons.append((wlabel, wconf, wx1, wy1, wx2, wy2))
+            last_custom_weapon_detections = fresh_weapons
+
+        weapon_detections = list(last_custom_weapon_detections) + coco_weapon_detections
         weapon_seen_now = False
         for label, conf, x1, y1, x2, y2 in weapon_detections:
             weapon_seen_now = True
-            weapon_alert_until = now + ALERT_BANNER_SECONDS
             last_weapon_box = (x1, y1, x2, y2, label)
             cv2.rectangle(weapon_frame, (x1, y1), (x2, y2), (255, 0, 255), 3)
             cv2.putText(
@@ -499,8 +540,18 @@ def generate_frames():
                 (255, 0, 255),
                 3,
             )
+
+        fresh_trigger_detections = (
+            list(last_custom_weapon_detections) if weapon_ran_now else []
+        ) + coco_weapon_detections
+        if fresh_trigger_detections:
+            weapon_alert_until = now + ALERT_BANNER_SECONDS
+            top_label, top_conf = max(
+                ((lbl, c) for lbl, c, *_ in fresh_trigger_detections),
+                key=lambda item: item[1],
+            )
             beep()
-            log_event("Zone 4", f"Weapon: {label}", conf)
+            log_event("Zone 4", f"Weapon: {top_label}", top_conf)
 
         if now < weapon_alert_until:
             if not weapon_seen_now and last_weapon_box is not None:

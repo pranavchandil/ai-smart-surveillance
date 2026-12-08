@@ -18,9 +18,9 @@ An AI-powered real-time multi-zone smart surveillance system built with **YOLOv8
 | Zone | Detection Target | Details |
 | --- | --- | --- |
 | **Zone 1: Fire** | Fire / Flames | Uses the custom `fire.pt` YOLOv8 model (`conf > 0.4`, alert triggered above `0.5`). |
-| **Zone 2: Abandoned Object** | Unattended Bags | Tracks `backpack`, `handbag`, and `suitcase` via ByteTrack; alerts when stationary for `> 7s` with no person within `220px`. |
+| **Zone 2: Abandoned Object** | Unattended Bags | Uses `yolov8s.pt` (`imgsz=480`) + ByteTrack (`conf >= 0.20`) with a `5s` grace period; alerts when stationary for `> 7s` with no person within `150px`. |
 | **Zone 3: Crowd Gathering** | Crowd Activity | Counts tracked persons; triggers a crowd gathering alert when `3+` people remain present for `> 5s`. |
-| **Zone 4: Weapon** | Weapons | Flags `knife` and `scissors` detections in real time. |
+| **Zone 4: Weapon** | Weapons | Runs custom `best_weapon.pt` (`guns`, `knife`, `conf >= 0.5`) every 2nd frame plus secondary COCO `knife` (`>= 0.30`) and `scissors` (`>= 0.50`). |
 
 ---
 
@@ -36,7 +36,7 @@ An AI-powered real-time multi-zone smart surveillance system built with **YOLOv8
 
 ## Tech Stack
 
-- **Computer Vision & AI:** Ultralytics YOLOv8 (`fire.pt`, `yolov8n.pt`), PyTorch, OpenCV, NumPy
+- **Computer Vision & AI:** Ultralytics YOLOv8 (`fire.pt`, `yolov8s.pt`, `best_weapon.pt`), PyTorch, OpenCV, NumPy
 - **Backend:** Flask, Pandas, Python-dotenv, Requests
 - **Frontend:** HTML5, CSS3, Vanilla JavaScript
 - **Notifications:** Telegram Bot API, Windows `winsound`
@@ -52,7 +52,9 @@ AI_Surveillance_system/
 ├── final4.py               # Original standalone OpenCV desktop script
 ├── train_my_model.py       # Custom YOLOv8 training script
 ├── fire.pt                 # Custom YOLOv8 fire detection weights (used by detector.py)
-├── yolov8n.pt              # YOLOv8 nano object & tracking weights (used by detector.py)
+├── yolov8s.pt              # YOLOv8 small object & tracking weights (auto-downloaded if missing)
+├── best_weapon.pt          # Custom YOLOv8 weapon detection weights (guns, knife)
+├── yolov8n.pt              # YOLOv8 nano weights (used by final4.py)
 ├── requirements.txt        # Python dependencies
 ├── .env.example            # Template for Telegram environment variables
 ├── .gitignore              # Git ignore rules (.env, logs, videos, datasets, venv)
