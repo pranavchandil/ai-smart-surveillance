@@ -1,7 +1,6 @@
 import os
 import time
 import threading
-from collections import defaultdict
 from datetime import datetime
 
 import cv2
@@ -20,7 +19,7 @@ TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 
 
-def send_telegram_alert(message):
+def _post_telegram_alert(message):
     try:
         if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
             return
@@ -31,6 +30,14 @@ def send_telegram_alert(message):
             print(" Telegram Alert Sent!")
     except Exception:
         pass
+
+
+def send_telegram_alert(message):
+    if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
+        return
+    threading.Thread(
+        target=_post_telegram_alert, args=(message,), daemon=True
+    ).start()
 
 
 # ============================= GPU SETUP =============================
@@ -46,6 +53,26 @@ VIDEO_PATH = "demo_surveillance.mp4"
 # Cooldown for alerts
 last_alert = {"fire": 0, "abandoned": 0, "weapon": 0, "crowd": 0}
 COOLDOWN = 10
+
+# Abandoned object tracking constants
+ABANDONED_SECONDS = 7
+ABANDONED_PERSON_DISTANCE = 150
+STATIONARY_PIXELS = 35
+TRACK_GRACE_SECONDS = 2.0
+TRACK_INHERIT_DISTANCE = 40
+ALERT_BANNER_SECONDS = 5.0
+
+# Detection confidence thresholds
+GLOBAL_CONF = 0.25
+CLASS_THRESHOLDS = {
+    "fire": 0.4,
+    "person": 0.4,
+    "backpack": 0.4,
+    "handbag": 0.4,
+    "suitcase": 0.4,
+    "knife": 0.30,
+    "scissors": 0.30,
+}
 
 capture_lock = threading.Lock()
 log_lock = threading.Lock()
@@ -81,7 +108,8 @@ def get_mode():
 
 def set_mode(use_video=None):
     """Switch between Live Camera and Video Demo mode safely."""
-    global USE_VIDEO, cap
+    global USE_VIDEO, cap, crowd_start_time
+    global abandoned_banner_until, weapon_alert_until, last_weapon_box
     with capture_lock:
         target = (not USE_VIDEO) if use_video is None else bool(use_video)
         if target and not os.path.exists(VIDEO_PATH):
@@ -95,6 +123,12 @@ def set_mode(use_video=None):
         if cap is not None:
             cap.release()
         cap = get_capture()
+        object_trackers.clear()
+        abandoned_alerted.clear()
+        abandoned_banner_until = 0.0
+        weapon_alert_until = 0.0
+        last_weapon_box = None
+        crowd_start_time = None
         return {
             "use_video": USE_VIDEO,
             "mode": "Video Demo" if USE_VIDEO else "Live Camera",
@@ -107,10 +141,11 @@ fire_model = YOLO("fire.pt").to(device)
 object_model = YOLO("yolov8n.pt").to(device)
 
 log_file = "surveillance_log.csv"
-object_trackers = defaultdict(
-    lambda: {"start_time": None, "last_pos": None, "stationary_time": 0}
-)
+object_trackers = {}
 abandoned_alerted = set()
+abandoned_banner_until = 0.0
+weapon_alert_until = 0.0
+last_weapon_box = None
 crowd_start_time = None
 
 last_beep = 0
@@ -204,6 +239,7 @@ def _build_offline_dashboard(message):
 def generate_frames():
     """Yield multipart/x-mixed-replace JPEG frames of the 4-zone dashboard."""
     global cap, crowd_start_time, fps_start_time, frame_count, fps
+    global abandoned_banner_until, weapon_alert_until, last_weapon_box
 
     while True:
         with capture_lock:
@@ -226,18 +262,21 @@ def generate_frames():
             time.sleep(0.5)
             continue
 
+        now = time.time()
         frame = cv2.resize(frame, (640, 480))
         original = frame.copy()
 
         frame_count += 1
-        if time.time() - fps_start_time >= 1.0:
+        if now - fps_start_time >= 1.0:
             fps = frame_count
             frame_count = 0
-            fps_start_time = time.time()
+            fps_start_time = now
 
         # ==================== ZONE 1: FIRE ====================
         fire_frame = original.copy()
-        fire_results = fire_model(fire_frame, imgsz=480, verbose=False, conf=0.4)
+        fire_results = fire_model(
+            fire_frame, imgsz=480, verbose=False, conf=CLASS_THRESHOLDS["fire"]
+        )
         fire_conf = 0.0
         fire_detected = False
 
@@ -283,18 +322,25 @@ def generate_frames():
             tracker="bytetrack.yaml",
             imgsz=480,
             verbose=False,
-            conf=0.4,
+            conf=GLOBAL_CONF,
             device=device,
         )
 
         current_persons = []
         person_count = 0
+        bag_detections = []
+        weapon_detections = []
 
+        # Pass 1: collect all persons and filter detections by per-class thresholds
         for r in results:
             for box in r.boxes:
                 cls = int(box.cls[0])
                 label = object_model.names[cls]
                 conf = float(box.conf[0])
+                threshold = CLASS_THRESHOLDS.get(label)
+                if threshold is None or conf < threshold:
+                    continue
+
                 x1, y1, x2, y2 = map(int, box.xyxy[0])
                 cx = (x1 + x2) // 2
                 cy = (y1 + y2) // 2
@@ -304,77 +350,181 @@ def generate_frames():
                     person_count += 1
                     current_persons.append((cx, cy))
                     cv2.rectangle(obj_frame, (x1, y1), (x2, y2), (0, 255, 0), 2)
+                elif label in ["backpack", "handbag", "suitcase"]:
+                    bag_detections.append((track_id, label, conf, x1, y1, x2, y2, cx, cy))
+                elif label in ["knife", "scissors"]:
+                    weapon_detections.append((label, conf, x1, y1, x2, y2))
 
-                # ==================== ZONE 2: ABANDONED ====================
-                if label in ["backpack", "handbag", "suitcase"]:
-                    cv2.rectangle(obj_frame, (x1, y1), (x2, y2), (0, 255, 255), 2)
-                    cv2.putText(
-                        obj_frame,
-                        label.upper(),
-                        (x1, y1 - 10),
-                        cv2.FONT_HERSHEY_SIMPLEX,
-                        0.55,
-                        (0, 255, 255),
-                        2,
-                    )
+        # Pass 2: evaluate bags with complete current_persons list
+        seen_bag_ids = set()
+        for track_id, label, conf, x1, y1, x2, y2, cx, cy in bag_detections:
+            box_color = (0, 255, 255)
+            box_thickness = 2
+            box_label = label.upper()
 
-                    if track_id:
-                        if track_id not in object_trackers:
-                            object_trackers[track_id] = {
-                                "start_time": time.time(),
-                                "last_pos": (cx, cy),
-                                "stationary_time": 0,
-                            }
+            if track_id is not None:
+                seen_bag_ids.add(track_id)
+                if track_id not in object_trackers:
+                    # Inherit timer if a recently lost stationary bag appears within 40px
+                    inherited = None
+                    best_dist = TRACK_INHERIT_DISTANCE
+                    best_old_id = None
+                    for old_id, old_t in list(object_trackers.items()):
+                        if old_id in seen_bag_ids:
+                            continue
+                        if now - old_t["last_seen"] <= TRACK_GRACE_SECONDS:
+                            d_lost = calculate_distance(old_t["last_pos"], (cx, cy))
+                            if d_lost <= best_dist:
+                                best_dist = d_lost
+                                best_old_id = old_id
+                                inherited = old_t
 
-                        t = object_trackers[track_id]
-                        dist = calculate_distance(t["last_pos"], (cx, cy))
+                    if inherited is not None:
+                        del object_trackers[best_old_id]
+                        object_trackers[track_id] = {
+                            "start_time": inherited["start_time"],
+                            "last_pos": (cx, cy),
+                            "stationary_time": now - inherited["start_time"],
+                            "last_seen": now,
+                            "alert_until": inherited["alert_until"],
+                            "alerted": inherited["alerted"],
+                            "last_box": (x1, y1, x2, y2),
+                            "label": label,
+                        }
+                        if best_old_id in abandoned_alerted:
+                            abandoned_alerted.add(track_id)
+                    else:
+                        object_trackers[track_id] = {
+                            "start_time": now,
+                            "last_pos": (cx, cy),
+                            "stationary_time": 0.0,
+                            "last_seen": now,
+                            "alert_until": 0.0,
+                            "alerted": False,
+                            "last_box": (x1, y1, x2, y2),
+                            "label": label,
+                        }
 
-                        if dist < 35:
-                            t["stationary_time"] = time.time() - t["start_time"]
-                        else:
-                            t["start_time"] = time.time()
-                            t["stationary_time"] = 0
-                        t["last_pos"] = (cx, cy)
+                t = object_trackers[track_id]
+                dist = calculate_distance(t["last_pos"], (cx, cy))
 
-                        if t["stationary_time"] > 7:  # Adjusted for better detection
-                            is_abandoned = True
-                            for px, py in current_persons:
-                                if calculate_distance((cx, cy), (px, py)) < 220:
-                                    is_abandoned = False
-                                    break
-                            if is_abandoned and track_id not in abandoned_alerted:
-                                abandoned_alerted.add(track_id)
-                                cv2.rectangle(
-                                    obj_frame, (100, 80), (540, 140), (0, 0, 255), -1
-                                )
-                                cv2.putText(
-                                    obj_frame,
-                                    "ABANDONED OBJECT!",
-                                    (140, 115),
-                                    cv2.FONT_HERSHEY_SIMPLEX,
-                                    0.9,
-                                    (255, 255, 255),
-                                    3,
-                                )
-                                beep()
-                                log_event(
-                                    "Zone 2", f"Abandoned {label} (ID:{track_id})", conf
-                                )
+                if dist < STATIONARY_PIXELS:
+                    t["stationary_time"] = now - t["start_time"]
+                else:
+                    t["start_time"] = now
+                    t["stationary_time"] = 0.0
 
-                # ==================== ZONE 4: WEAPON ====================
-                if label in ["knife", "scissors"]:
-                    cv2.rectangle(weapon_frame, (x1, y1), (x2, y2), (255, 0, 255), 3)
-                    cv2.putText(
-                        weapon_frame,
-                        "WEAPON DETECTED",
-                        (x1, y1 - 10),
-                        cv2.FONT_HERSHEY_SIMPLEX,
-                        0.65,
-                        (255, 0, 255),
-                        3,
-                    )
-                    beep()
-                    log_event("Zone 4", f"Weapon: {label}", conf)
+                t["last_pos"] = (cx, cy)
+                t["last_seen"] = now
+                t["last_box"] = (x1, y1, x2, y2)
+                t["label"] = label
+
+                if t["stationary_time"] > ABANDONED_SECONDS:
+                    is_abandoned = True
+                    for px, py in current_persons:
+                        if calculate_distance((cx, cy), (px, py)) < ABANDONED_PERSON_DISTANCE:
+                            is_abandoned = False
+                            break
+                    if is_abandoned and not t["alerted"] and track_id not in abandoned_alerted:
+                        t["alerted"] = True
+                        abandoned_alerted.add(track_id)
+                        t["alert_until"] = now + ALERT_BANNER_SECONDS
+                        abandoned_banner_until = max(abandoned_banner_until, t["alert_until"])
+                        beep()
+                        log_event(
+                            "Zone 2", f"Abandoned {label} (ID:{track_id})", conf
+                        )
+
+                if now < t["alert_until"]:
+                    box_color = (0, 0, 255)
+                    box_thickness = 3
+                    box_label = f"ABANDONED {label.upper()}"
+
+            cv2.rectangle(obj_frame, (x1, y1), (x2, y2), box_color, box_thickness)
+            cv2.putText(
+                obj_frame,
+                box_label,
+                (x1, y1 - 10),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.55,
+                box_color,
+                2,
+            )
+
+        # Keep red box for flickering tracks during alert_until and prune expired lost tracks
+        for tid in list(object_trackers.keys()):
+            if tid in seen_bag_ids:
+                continue
+            t = object_trackers[tid]
+            if now < t["alert_until"]:
+                bx1, by1, bx2, by2 = t["last_box"]
+                cv2.rectangle(obj_frame, (bx1, by1), (bx2, by2), (0, 0, 255), 3)
+                cv2.putText(
+                    obj_frame,
+                    f"ABANDONED {t['label'].upper()}",
+                    (bx1, by1 - 10),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.55,
+                    (0, 0, 255),
+                    2,
+                )
+            elif now - t["last_seen"] > TRACK_GRACE_SECONDS:
+                del object_trackers[tid]
+
+        if now < abandoned_banner_until:
+            cv2.rectangle(obj_frame, (100, 80), (540, 140), (0, 0, 255), -1)
+            cv2.putText(
+                obj_frame,
+                "ABANDONED OBJECT!",
+                (140, 115),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.9,
+                (255, 255, 255),
+                3,
+            )
+
+        # ==================== ZONE 4: WEAPON ====================
+        weapon_seen_now = False
+        for label, conf, x1, y1, x2, y2 in weapon_detections:
+            weapon_seen_now = True
+            weapon_alert_until = now + ALERT_BANNER_SECONDS
+            last_weapon_box = (x1, y1, x2, y2, label)
+            cv2.rectangle(weapon_frame, (x1, y1), (x2, y2), (255, 0, 255), 3)
+            cv2.putText(
+                weapon_frame,
+                f"WEAPON: {label.upper()}",
+                (x1, y1 - 10),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.65,
+                (255, 0, 255),
+                3,
+            )
+            beep()
+            log_event("Zone 4", f"Weapon: {label}", conf)
+
+        if now < weapon_alert_until:
+            if not weapon_seen_now and last_weapon_box is not None:
+                wx1, wy1, wx2, wy2, wlabel = last_weapon_box
+                cv2.rectangle(weapon_frame, (wx1, wy1), (wx2, wy2), (255, 0, 255), 3)
+                cv2.putText(
+                    weapon_frame,
+                    f"WEAPON: {wlabel.upper()}",
+                    (wx1, wy1 - 10),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.65,
+                    (255, 0, 255),
+                    3,
+                )
+            cv2.rectangle(weapon_frame, (140, 80), (500, 130), (255, 0, 255), -1)
+            cv2.putText(
+                weapon_frame,
+                "WEAPON DETECTED!",
+                (165, 115),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.9,
+                (255, 255, 255),
+                3,
+            )
 
         # ==================== ZONE 3: ACTIVITY ====================
         cv2.putText(

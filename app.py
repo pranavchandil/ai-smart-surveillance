@@ -1,7 +1,8 @@
 import os
+from datetime import datetime
 
 import pandas as pd
-from flask import Flask, Response, jsonify, render_template, request
+from flask import Flask, Response, jsonify, render_template, request, send_file
 
 from detector import generate_frames, get_mode, log_file, log_lock, set_mode
 
@@ -40,8 +41,31 @@ def api_events():
             df[col] = default_val
 
     recent = df[["Time", "Zone", "Event", "Confidence"]].tail(10).iloc[::-1]
-    recent = recent.fillna("")
+    recent = recent.astype(object).fillna("")
     return jsonify(recent.to_dict(orient="records"))
+
+
+@app.route("/download/log")
+def download_log():
+    if not os.path.exists(log_file) or os.path.getsize(log_file) == 0:
+        return jsonify({"error": "No surveillance alert log file is available yet."}), 404
+
+    with log_lock:
+        try:
+            df = pd.read_csv(log_file)
+        except Exception:
+            return jsonify({"error": "The surveillance alert log file could not be read."}), 404
+
+    if df.empty:
+        return jsonify({"error": "The surveillance alert log is currently empty."}), 404
+
+    filename = f"surveillance_log_{datetime.now().strftime('%Y-%m-%d')}.csv"
+    return send_file(
+        os.path.abspath(log_file),
+        mimetype="text/csv",
+        as_attachment=True,
+        download_name=filename,
+    )
 
 
 @app.route("/api/mode", methods=["GET", "POST"])

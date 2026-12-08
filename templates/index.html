@@ -119,6 +119,35 @@
       cursor: not-allowed;
     }
 
+    .btn-download {
+      background-color: var(--bg-surface-alt);
+      color: var(--accent-cyan);
+      border: 1px solid var(--border-color);
+      border-radius: 6px;
+      padding: 6px 12px;
+      font-size: 0.78rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: border-color 0.15s ease, background-color 0.15s ease;
+    }
+
+    .btn-download:hover:not(:disabled) {
+      border-color: var(--accent-cyan);
+      background-color: rgba(34, 211, 238, 0.1);
+    }
+
+    .btn-download:disabled {
+      opacity: 0.55;
+      cursor: not-allowed;
+    }
+
+    .alerts-header-actions {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
     .main-grid {
       flex: 1;
       display: grid;
@@ -350,8 +379,15 @@
 
     <aside class="card">
       <div class="card-header">
-        <span class="card-title">Recent Alerts</span>
-        <span id="lastUpdated" class="card-subtitle">Refreshing every 3s</span>
+        <div>
+          <div class="card-title">Recent Alerts</div>
+          <div id="lastUpdated" class="card-subtitle">Refreshing every 3s</div>
+        </div>
+        <div class="alerts-header-actions">
+          <button id="downloadLogBtn" class="btn-download" type="button">
+            Download Log (CSV)
+          </button>
+        </div>
       </div>
 
       <div id="alertsError" class="error-banner" role="alert"></div>
@@ -379,6 +415,7 @@
   <script>
     const modeValueEl = document.getElementById("modeValue");
     const switchModeBtn = document.getElementById("switchModeBtn");
+    const downloadLogBtn = document.getElementById("downloadLogBtn");
     const alertsBodyEl = document.getElementById("alertsBody");
     const alertsErrorEl = document.getElementById("alertsError");
     const lastUpdatedEl = document.getElementById("lastUpdated");
@@ -498,6 +535,44 @@
 
     videoFeedEl.addEventListener("load", () => {
       videoErrorEl.style.display = "none";
+    });
+
+    downloadLogBtn.addEventListener("click", async () => {
+      downloadLogBtn.disabled = true;
+      alertsErrorEl.style.display = "none";
+      try {
+        const response = await fetch("/download/log");
+        if (!response.ok) {
+          let message = "Unable to download the alert log.";
+          try {
+            const errData = await response.json();
+            if (errData && errData.error) {
+              message = errData.error;
+            }
+          } catch (_) {}
+          throw new Error(message);
+        }
+
+        const disposition = response.headers.get("Content-Disposition") || "";
+        const match = disposition.match(/filename="?([^"]+)"?/i);
+        const today = new Date().toISOString().slice(0, 10);
+        const filename = match ? match[1] : `surveillance_log_${today}.csv`;
+
+        const blob = await response.blob();
+        const url = window.URL.createObjectURL(blob);
+        const link = document.createElement("a");
+        link.href = url;
+        link.download = filename;
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        window.URL.revokeObjectURL(url);
+      } catch (err) {
+        alertsErrorEl.textContent = err.message || "Unable to download the alert log.";
+        alertsErrorEl.style.display = "block";
+      } finally {
+        downloadLogBtn.disabled = false;
+      }
     });
 
     fetchMode();
