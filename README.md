@@ -50,13 +50,15 @@ AI_Surveillance_system/
 ├── app.py                  # Flask web server and REST/MJPEG endpoints
 ├── detector.py             # YOLOv8 multi-zone detection & MJPEG frame generator
 ├── final4.py               # Original standalone OpenCV desktop script
-├── fire.pt                 # Custom YOLOv8 fire detection weights
-├── yolov8n.pt              # YOLOv8 nano object & tracking weights
+├── train_my_model.py       # Custom YOLOv8 training script
+├── fire.pt                 # Custom YOLOv8 fire detection weights (used by detector.py)
+├── yolov8n.pt              # YOLOv8 nano object & tracking weights (used by detector.py)
 ├── requirements.txt        # Python dependencies
 ├── .env.example            # Template for Telegram environment variables
 ├── .gitignore              # Git ignore rules (.env, logs, videos, datasets, venv)
 ├── templates/
 │   └── index.html          # Dark-themed responsive web dashboard
+├── old_versions/           # Archived earlier scripts and unused model weights
 └── README.md               # Project documentation
 ```
 
