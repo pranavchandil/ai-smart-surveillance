@@ -1,0 +1,25 @@
+# Environment variables
+.env
+
+# Python bytecode
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# Virtual environments
+venv/
+.venv/
+
+# Surveillance logs & generated data
+surveillance_log.csv
+surveillance_logs.csv
+event_log.xlsx
+
+# Video files
+*.mp4
+
+# Large local datasets & training runs
+dataset/
+runs/
+yolov8m.pt

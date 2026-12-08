@@ -1,0 +1,508 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AI Smart Surveillance System</title>
+  <style>
+    :root {
+      --bg-primary: #0b0f17;
+      --bg-surface: #131a26;
+      --bg-surface-alt: #192233;
+      --border-color: #253248;
+      --text-primary: #e6edf7;
+      --text-muted: #8fa1bc;
+      --accent-cyan: #22d3ee;
+      --accent-green: #10b981;
+      --accent-amber: #f59e0b;
+      --accent-red: #ef4444;
+      --accent-purple: #d946ef;
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      background-color: var(--bg-primary);
+      color: var(--text-primary);
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+    }
+
+    header {
+      background-color: var(--bg-surface);
+      border-bottom: 1px solid var(--border-color);
+      padding: 16px 24px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+
+    .brand-indicator {
+      width: 12px;
+      height: 12px;
+      border-radius: 50%;
+      background-color: var(--accent-green);
+      box-shadow: 0 0 10px var(--accent-green);
+      flex-shrink: 0;
+    }
+
+    h1 {
+      font-size: 1.35rem;
+      font-weight: 600;
+      letter-spacing: 0.02em;
+    }
+
+    .status-controls {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+
+    .mode-status {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      background-color: var(--bg-surface-alt);
+      border: 1px solid var(--border-color);
+      border-radius: 999px;
+      padding: 6px 14px;
+      font-size: 0.875rem;
+      color: var(--text-primary);
+    }
+
+    .mode-label {
+      color: var(--text-muted);
+    }
+
+    .mode-value {
+      font-weight: 600;
+      color: var(--accent-cyan);
+    }
+
+    .btn-switch {
+      background-color: var(--accent-cyan);
+      color: #061018;
+      border: none;
+      border-radius: 8px;
+      padding: 8px 16px;
+      font-size: 0.875rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: opacity 0.15s ease, transform 0.1s ease;
+    }
+
+    .btn-switch:hover:not(:disabled) {
+      opacity: 0.9;
+    }
+
+    .btn-switch:active:not(:disabled) {
+      transform: scale(0.98);
+    }
+
+    .btn-switch:disabled {
+      opacity: 0.55;
+      cursor: not-allowed;
+    }
+
+    .main-grid {
+      flex: 1;
+      display: grid;
+      grid-template-columns: minmax(0, 2.2fr) minmax(320px, 1fr);
+      gap: 20px;
+      padding: 20px 24px;
+      max-width: 1680px;
+      width: 100%;
+      margin: 0 auto;
+    }
+
+    .card {
+      background-color: var(--bg-surface);
+      border: 1px solid var(--border-color);
+      border-radius: 12px;
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+    }
+
+    .card-header {
+      padding: 14px 18px;
+      border-bottom: 1px solid var(--border-color);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .card-title {
+      font-size: 1rem;
+      font-weight: 600;
+    }
+
+    .card-subtitle {
+      font-size: 0.8rem;
+      color: var(--text-muted);
+    }
+
+    .video-wrapper {
+      background-color: #05080e;
+      flex: 1;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      min-height: 360px;
+      position: relative;
+    }
+
+    .video-feed {
+      width: 100%;
+      height: auto;
+      display: block;
+      object-fit: contain;
+    }
+
+    .video-error {
+      display: none;
+      padding: 24px;
+      text-align: center;
+      color: var(--accent-red);
+      font-size: 0.95rem;
+    }
+
+    .zones-legend {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      padding: 12px 18px;
+      border-top: 1px solid var(--border-color);
+      background-color: var(--bg-surface-alt);
+      font-size: 0.8rem;
+      color: var(--text-muted);
+    }
+
+    .legend-item {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+    }
+
+    .table-container {
+      flex: 1;
+      overflow-x: auto;
+      overflow-y: auto;
+      max-height: 680px;
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.86rem;
+    }
+
+    thead th {
+      position: sticky;
+      top: 0;
+      background-color: var(--bg-surface-alt);
+      color: var(--text-muted);
+      font-weight: 600;
+      text-align: left;
+      padding: 11px 14px;
+      border-bottom: 1px solid var(--border-color);
+      white-space: nowrap;
+    }
+
+    tbody td {
+      padding: 11px 14px;
+      border-bottom: 1px solid var(--border-color);
+      vertical-align: middle;
+    }
+
+    tbody tr:hover {
+      background-color: rgba(255, 255, 255, 0.03);
+    }
+
+    .zone-badge {
+      display: inline-block;
+      padding: 3px 8px;
+      border-radius: 6px;
+      font-size: 0.78rem;
+      font-weight: 600;
+      white-space: nowrap;
+      background-color: rgba(143, 161, 188, 0.14);
+      color: var(--text-primary);
+    }
+
+    .zone-1 {
+      background-color: rgba(239, 68, 68, 0.18);
+      color: #fca5a5;
+    }
+
+    .zone-2 {
+      background-color: rgba(34, 211, 238, 0.16);
+      color: #67e8f9;
+    }
+
+    .zone-3 {
+      background-color: rgba(245, 158, 11, 0.18);
+      color: #fcd34d;
+    }
+
+    .zone-4 {
+      background-color: rgba(217, 70, 239, 0.18);
+      color: #f0abfc;
+    }
+
+    .empty-state,
+    .status-banner {
+      padding: 20px 16px;
+      text-align: center;
+      color: var(--text-muted);
+      font-size: 0.9rem;
+    }
+
+    .error-banner {
+      display: none;
+      margin: 12px 18px 0;
+      padding: 10px 12px;
+      border-radius: 8px;
+      background-color: rgba(239, 68, 68, 0.15);
+      border: 1px solid rgba(239, 68, 68, 0.4);
+      color: #fca5a5;
+      font-size: 0.85rem;
+    }
+
+    @media (max-width: 1024px) {
+      .main-grid {
+        grid-template-columns: 1fr;
+        padding: 16px;
+      }
+
+      .table-container {
+        max-height: 420px;
+      }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <span class="brand-indicator" aria-hidden="true"></span>
+      <h1>AI Smart Surveillance System</h1>
+    </div>
+
+    <div class="status-controls">
+      <div class="mode-status" aria-live="polite">
+        <span class="mode-label">Mode:</span>
+        <span id="modeValue" class="mode-value">Loading...</span>
+      </div>
+      <button id="switchModeBtn" class="btn-switch" type="button">
+        Switch Mode
+      </button>
+    </div>
+  </header>
+
+  <main class="main-grid">
+    <section class="card">
+      <div class="card-header">
+        <span class="card-title">Live 4-Zone Monitoring Feed</span>
+        <span class="card-subtitle">YOLOv8 + OpenCV Real-Time Stream</span>
+      </div>
+
+      <div class="video-wrapper">
+        <img
+          id="videoFeed"
+          class="video-feed"
+          src="/video_feed"
+          alt="AI Smart Surveillance Live 4-Zone Video Feed"
+        />
+        <div id="videoError" class="video-error">
+          Unable to load the video stream. Please verify that the server is running.
+        </div>
+      </div>
+
+      <div class="zones-legend">
+        <span class="legend-item"><span class="dot" style="background: var(--accent-red);"></span>Zone 1: Fire Detection</span>
+        <span class="legend-item"><span class="dot" style="background: var(--accent-cyan);"></span>Zone 2: Abandoned Object</span>
+        <span class="legend-item"><span class="dot" style="background: var(--accent-green);"></span>Zone 3: Crowd Gathering</span>
+        <span class="legend-item"><span class="dot" style="background: var(--accent-purple);"></span>Zone 4: Weapon Detection</span>
+      </div>
+    </section>
+
+    <aside class="card">
+      <div class="card-header">
+        <span class="card-title">Recent Alerts</span>
+        <span id="lastUpdated" class="card-subtitle">Refreshing every 3s</span>
+      </div>
+
+      <div id="alertsError" class="error-banner" role="alert"></div>
+
+      <div class="table-container">
+        <table>
+          <thead>
+            <tr>
+              <th>Time</th>
+              <th>Zone</th>
+              <th>Event</th>
+              <th>Confidence</th>
+            </tr>
+          </thead>
+          <tbody id="alertsBody">
+            <tr>
+              <td colspan="4" class="empty-state">Loading recent alerts...</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </aside>
+  </main>
+
+  <script>
+    const modeValueEl = document.getElementById("modeValue");
+    const switchModeBtn = document.getElementById("switchModeBtn");
+    const alertsBodyEl = document.getElementById("alertsBody");
+    const alertsErrorEl = document.getElementById("alertsError");
+    const lastUpdatedEl = document.getElementById("lastUpdated");
+    const videoFeedEl = document.getElementById("videoFeed");
+    const videoErrorEl = document.getElementById("videoError");
+
+    let currentUseVideo = false;
+
+    function escapeHtml(value) {
+      return String(value ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+    }
+
+    function getZoneClass(zone) {
+      const text = String(zone || "").toLowerCase();
+      if (text.includes("1")) return "zone-1";
+      if (text.includes("2")) return "zone-2";
+      if (text.includes("3")) return "zone-3";
+      if (text.includes("4")) return "zone-4";
+      return "";
+    }
+
+    function updateModeUI(data) {
+      currentUseVideo = Boolean(data.use_video);
+      modeValueEl.textContent = data.mode || (currentUseVideo ? "Video Demo" : "Live Camera");
+      switchModeBtn.textContent = currentUseVideo
+        ? "Switch to Live Camera"
+        : "Switch to Video Demo";
+    }
+
+    async function fetchMode() {
+      try {
+        const response = await fetch("/api/mode");
+        if (!response.ok) {
+          throw new Error("Failed to fetch current mode");
+        }
+        const data = await response.json();
+        updateModeUI(data);
+      } catch (err) {
+        modeValueEl.textContent = "Unavailable";
+      }
+    }
+
+    switchModeBtn.addEventListener("click", async () => {
+      switchModeBtn.disabled = true;
+      alertsErrorEl.style.display = "none";
+      try {
+        const response = await fetch("/api/mode", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ use_video: !currentUseVideo })
+        });
+        const data = await response.json();
+        if (!response.ok) {
+          throw new Error(data.error || "Unable to switch mode.");
+        }
+        updateModeUI(data);
+      } catch (err) {
+        alertsErrorEl.textContent = err.message || "Error switching camera mode.";
+        alertsErrorEl.style.display = "block";
+      } finally {
+        switchModeBtn.disabled = false;
+      }
+    });
+
+    async function fetchEvents() {
+      try {
+        const response = await fetch("/api/events");
+        if (!response.ok) {
+          throw new Error("Server returned status " + response.status);
+        }
+        const events = await response.json();
+        alertsErrorEl.style.display = "none";
+
+        if (!Array.isArray(events) || events.length === 0) {
+          alertsBodyEl.innerHTML =
+            '<tr><td colspan="4" class="empty-state">No alerts recorded yet.</td></tr>';
+        } else {
+          alertsBodyEl.innerHTML = events
+            .map((row) => {
+              const time = escapeHtml(row.Time || "-");
+              const zone = escapeHtml(row.Zone || "-");
+              const eventText = escapeHtml(row.Event || "-");
+              const conf =
+                row.Confidence !== "" && row.Confidence !== null && row.Confidence !== undefined
+                  ? escapeHtml(row.Confidence)
+                  : "-";
+              const zoneClass = getZoneClass(row.Zone);
+
+              return `
+                <tr>
+                  <td>${time}</td>
+                  <td><span class="zone-badge ${zoneClass}">${zone}</span></td>
+                  <td>${eventText}</td>
+                  <td>${conf}</td>
+                </tr>
+              `;
+            })
+            .join("");
+        }
+
+        const now = new Date();
+        lastUpdatedEl.textContent = "Updated at " + now.toLocaleTimeString();
+      } catch (err) {
+        alertsErrorEl.textContent = "Unable to refresh alerts from server.";
+        alertsErrorEl.style.display = "block";
+      }
+    }
+
+    videoFeedEl.addEventListener("error", () => {
+      videoErrorEl.style.display = "block";
+    });
+
+    videoFeedEl.addEventListener("load", () => {
+      videoErrorEl.style.display = "none";
+    });
+
+    fetchMode();
+    fetchEvents();
+    setInterval(fetchEvents, 3000);
+  </script>
+</body>
+</html>

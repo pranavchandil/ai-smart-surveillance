@@ -1,0 +1,9 @@
+flask
+python-dotenv
+opencv-python
+numpy
+pandas
+ultralytics
+lap>=0.5.12
+torch
+requests
