@@ -55,8 +55,17 @@ FIRE_MODEL_PATH = "fire.pt"
 OBJECT_MODEL_PATH = "yolov8s.pt"
 OBJECT_IMGSZ = 480
 WEAPON_MODEL_PATH = "best_weapon.pt"
-WEAPON_CONF = 0.5
+WEAPON_IMGSZ = 640
+WEAPON_USE_PERSON_CROPS = True
+WEAPON_USE_CLAHE = False
 WEAPON_EVERY_N_FRAMES = 2
+WEAPON_CONFIRM_FRAMES = 2
+WEAPON_CONFIRM_WINDOW = 1.5
+WEAPON_CLASS_THRESHOLDS = {
+    "guns": 0.45,
+    "knife": 0.35,
+}
+WEAPON_GLOBAL_CONF = min(WEAPON_CLASS_THRESHOLDS.values())
 
 # Cooldown for alerts
 last_alert = {"fire": 0, "abandoned": 0, "weapon": 0, "crowd": 0}
@@ -139,6 +148,7 @@ def set_mode(use_video=None):
         last_weapon_box = None
         weapon_frame_counter = 0
         last_custom_weapon_detections = []
+        weapon_confirm_history.clear()
         crowd_start_time = None
         return {
             "use_video": USE_VIDEO,
@@ -160,6 +170,7 @@ weapon_alert_until = 0.0
 last_weapon_box = None
 weapon_frame_counter = 0
 last_custom_weapon_detections = []
+weapon_confirm_history = {}
 crowd_start_time = None
 
 last_beep = 0
@@ -250,6 +261,15 @@ def _build_offline_dashboard(message):
     return np.vstack((header, dashboard))
 
 
+def _apply_clahe(bgr_image):
+    """Apply CLAHE contrast enhancement on the LAB L channel."""
+    lab = cv2.cvtColor(bgr_image, cv2.COLOR_BGR2LAB)
+    l_chan, a_chan, b_chan = cv2.split(lab)
+    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+    l_enhanced = clahe.apply(l_chan)
+    return cv2.cvtColor(cv2.merge((l_enhanced, a_chan, b_chan)), cv2.COLOR_LAB2BGR)
+
+
 def _find_matching_track(cx, cy, now, exclude_ids):
     """Find the closest recent track within TRACK_GRACE_SECONDS and TRACK_INHERIT_DISTANCE."""
     best_id = None
@@ -293,7 +313,8 @@ def generate_frames():
             continue
 
         now = time.time()
-        frame = cv2.resize(frame, (640, 480))
+        raw_frame = frame
+        frame = cv2.resize(raw_frame, (640, 480))
         original = frame.copy()
 
         frame_count += 1
@@ -357,6 +378,7 @@ def generate_frames():
         )
 
         current_persons = []
+        person_boxes = []
         person_count = 0
         bag_detections = []
         coco_weapon_detections = []
@@ -379,6 +401,7 @@ def generate_frames():
                 if label == "person":
                     person_count += 1
                     current_persons.append((cx, cy))
+                    person_boxes.append((x1, y1, x2, y2))
                     cv2.rectangle(obj_frame, (x1, y1), (x2, y2), (0, 255, 0), 2)
                 elif label in ["backpack", "handbag", "suitcase"]:
                     bag_detections.append((track_id, label, conf, x1, y1, x2, y2, cx, cy))
@@ -508,21 +531,63 @@ def generate_frames():
         weapon_frame_counter += 1
         weapon_ran_now = (weapon_frame_counter - 1) % WEAPON_EVERY_N_FRAMES == 0
         if weapon_ran_now:
-            weapon_results = weapon_model(
-                original,
-                imgsz=OBJECT_IMGSZ,
-                verbose=False,
-                conf=WEAPON_CONF,
-                device=device,
-            )
             fresh_weapons = []
-            for wr in weapon_results:
-                for wbox in wr.boxes:
-                    wcls = int(wbox.cls[0])
-                    wlabel = weapon_model.names[wcls]
-                    wconf = float(wbox.conf[0])
-                    wx1, wy1, wx2, wy2 = map(int, wbox.xyxy[0])
-                    fresh_weapons.append((wlabel, wconf, wx1, wy1, wx2, wy2))
+            if WEAPON_USE_PERSON_CROPS:
+                h_raw, w_raw = raw_frame.shape[:2]
+                sx, sy = w_raw / 640.0, h_raw / 480.0
+                for px1, py1, px2, py2 in person_boxes:
+                    rx1, rx2 = px1 * sx, px2 * sx
+                    ry1, ry2 = py1 * sy, py2 * sy
+                    bw, bh = rx2 - rx1, ry2 - ry1
+                    cx1 = max(0, int(rx1 - 0.2 * bw))
+                    cy1 = max(0, int(ry1 - 0.2 * bh))
+                    cx2 = min(w_raw, int(rx2 + 0.2 * bw))
+                    cy2 = min(h_raw, int(ry2 + 0.2 * bh))
+                    if cx2 <= cx1 or cy2 <= cy1:
+                        continue
+                    crop = raw_frame[cy1:cy2, cx1:cx2]
+                    if WEAPON_USE_CLAHE:
+                        crop = _apply_clahe(crop)
+                    weapon_results = weapon_model(
+                        crop,
+                        imgsz=WEAPON_IMGSZ,
+                        verbose=False,
+                        conf=WEAPON_GLOBAL_CONF,
+                        device=device,
+                    )
+                    for wr in weapon_results:
+                        for wbox in wr.boxes:
+                            wcls = int(wbox.cls[0])
+                            wlabel = weapon_model.names[wcls]
+                            wconf = float(wbox.conf[0])
+                            w_thresh = WEAPON_CLASS_THRESHOLDS.get(wlabel)
+                            if w_thresh is None or wconf < w_thresh:
+                                continue
+                            bx1, by1, bx2, by2 = map(float, wbox.xyxy[0])
+                            gx1 = max(0, min(639, int((cx1 + bx1) / sx)))
+                            gy1 = max(0, min(479, int((cy1 + by1) / sy)))
+                            gx2 = max(0, min(639, int((cx1 + bx2) / sx)))
+                            gy2 = max(0, min(479, int((cy1 + by2) / sy)))
+                            fresh_weapons.append((wlabel, wconf, gx1, gy1, gx2, gy2))
+            else:
+                weapon_input = _apply_clahe(original) if WEAPON_USE_CLAHE else original
+                weapon_results = weapon_model(
+                    weapon_input,
+                    imgsz=WEAPON_IMGSZ,
+                    verbose=False,
+                    conf=WEAPON_GLOBAL_CONF,
+                    device=device,
+                )
+                for wr in weapon_results:
+                    for wbox in wr.boxes:
+                        wcls = int(wbox.cls[0])
+                        wlabel = weapon_model.names[wcls]
+                        wconf = float(wbox.conf[0])
+                        w_thresh = WEAPON_CLASS_THRESHOLDS.get(wlabel)
+                        if w_thresh is None or wconf < w_thresh:
+                            continue
+                        wx1, wy1, wx2, wy2 = map(int, wbox.xyxy[0])
+                        fresh_weapons.append((wlabel, wconf, wx1, wy1, wx2, wy2))
             last_custom_weapon_detections = fresh_weapons
 
         weapon_detections = list(last_custom_weapon_detections) + coco_weapon_detections
@@ -544,12 +609,22 @@ def generate_frames():
         fresh_trigger_detections = (
             list(last_custom_weapon_detections) if weapon_ran_now else []
         ) + coco_weapon_detections
+        confirmed_triggers = []
         if fresh_trigger_detections:
+            seen_classes_this_frame = set()
+            for lbl, c, *_ in fresh_trigger_detections:
+                if lbl not in seen_classes_this_frame:
+                    seen_classes_this_frame.add(lbl)
+                    hist = weapon_confirm_history.get(lbl, [])
+                    hist = [ts for ts in hist if now - ts <= WEAPON_CONFIRM_WINDOW]
+                    hist.append(now)
+                    weapon_confirm_history[lbl] = hist
+                if len(weapon_confirm_history.get(lbl, [])) >= WEAPON_CONFIRM_FRAMES:
+                    confirmed_triggers.append((lbl, c))
+
+        if confirmed_triggers:
             weapon_alert_until = now + ALERT_BANNER_SECONDS
-            top_label, top_conf = max(
-                ((lbl, c) for lbl, c, *_ in fresh_trigger_detections),
-                key=lambda item: item[1],
-            )
+            top_label, top_conf = max(confirmed_triggers, key=lambda item: item[1])
             beep()
             log_event("Zone 4", f"Weapon: {top_label}", top_conf)
 
